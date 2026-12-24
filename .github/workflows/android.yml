@@ -1,0 +1,96 @@
+name: Build Android APK
+
+on:
+  push:
+  workflow_dispatch:
+
+env:
+  GODOT: "4.8"
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Unzip project
+        run: |
+          zips=(*.zip)
+          [ ${#zips[@]} -eq 1 ] || { echo "В корне должен быть ровно один ZIP"; exit 1; }
+          unzip -q "${zips[0]}" -d build
+          file=$(find build -name project.godot | head -n 1)
+          [ -n "$file" ] || { echo "project.godot не найден"; exit 1; }
+          echo "PROJ=$(dirname "$file")" >> "$GITHUB_ENV"
+
+      - name: Install Godot and templates
+        run: |
+          base=https://github.com/godotengine/godot/releases/download/$GODOT-stable
+          curl -fsSLO $base/Godot_v$GODOT-stable_linux.x86_64.zip
+          curl -fsSLO $base/Godot_v$GODOT-stable_export_templates.tpz
+          unzip -q Godot_v$GODOT-stable_linux.x86_64.zip
+          sudo mv Godot_v$GODOT-stable_linux.x86_64 /usr/local/bin/godot
+          dir=~/.local/share/godot/export_templates/$GODOT.stable
+          mkdir -p $dir
+          unzip -q Godot_v$GODOT-stable_export_templates.tpz
+          mv templates/* $dir/
+
+      - name: Configure Android
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platform-tools" "build-tools;36.1.0" "platforms;android-36"
+          keytool -genkeypair -keyalg RSA -alias androiddebugkey -keypass android \
+            -keystore "$HOME/debug.keystore" -storepass android -validity 9999 \
+            -dname "CN=Android Debug,O=Android,C=US"
+          mkdir -p ~/.config/godot
+          cat > ~/.config/godot/editor_settings-$GODOT.tres <<EOF
+          [gd_resource type="EditorSettings" format=3]
+
+          [resource]
+          export/android/java_sdk_path = "$JAVA_HOME"
+          export/android/android_sdk_path = "$ANDROID_HOME"
+          EOF
+          cat > "$PROJ/export_presets.cfg" <<EOF
+          [preset.0]
+          name="Android"
+          platform="Android"
+          runnable=true
+          export_filter="all_resources"
+          include_filter=""
+          exclude_filter=""
+          export_path=""
+
+          [preset.0.options]
+          gradle_build/use_gradle_build=false
+          architectures/arm64-v8a=true
+          package/unique_name="com.afterland.game"
+          package/name="AFTERLAND"
+          package/signed=true
+          screen/immersive_mode=true
+          EOF
+
+      - name: Check scripts
+        run: |
+          godot --headless --path "$PROJ" --import 2>&1 | tee import.log || true
+          timeout 120 godot --headless --path "$PROJ" --quit-after 300 2>&1 | tee run.log
+          if grep -E "SCRIPT ERROR|Parse Error" import.log run.log; then exit 1; fi
+
+      - name: Export APK
+        env:
+          GODOT_ANDROID_KEYSTORE_DEBUG_PATH: /home/runner/debug.keystore
+          GODOT_ANDROID_KEYSTORE_DEBUG_USER: androiddebugkey
+          GODOT_ANDROID_KEYSTORE_DEBUG_PASSWORD: android
+        run: |
+          godot --headless --path "$PROJ" --export-debug Android "$GITHUB_WORKSPACE/AFTERLAND.apk"
+          test -s AFTERLAND.apk
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: AFTERLAND-apk
+          path: AFTERLAND.apk
